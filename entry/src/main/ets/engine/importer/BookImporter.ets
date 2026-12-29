@@ -8,14 +8,14 @@
  * 未借鉴：`waylau/harmonyos-tutorial`（仓库无 LICENSE = 保留所有权利，只能看 API 形态）
  */
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
-import { util } from '@kit.ArkTS';
+import { taskpool, util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { BookDb } from '../../data/BookDb';
 import { BookRecord } from '../../common/Types';
-import { parseTxtSync, MAX_TXT_BYTES, CHAPTER_DIR } from '../parser/TxtParser';
+import { parseTxtSync, TxtParseResult, MAX_TXT_BYTES, CHAPTER_DIR } from '../parser/TxtParser';
 import { parseEpub, MAX_EPUB_BYTES, readEpubResource } from '../parser/EpubParser';
-import { parseMarkupSync } from '../parser/MarkupParser';
-import { parseMobiSync } from '../parser/MobiParser';
+import { parseMarkupSync, MarkupResult } from '../parser/MarkupParser';
+import { parseMobiSync, MobiResult } from '../parser/MobiParser';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'RockReader';
@@ -199,6 +199,27 @@ export function writeCover(bookPath: string, coverHref: string): void {
   }
 }
 
+// 预切章格式只传沙箱路径和格式给工作线程，整本读取、解码和写章都在同一任务里完成。
+@Concurrent
+function importTxt(path: string): TxtParseResult {
+  return parseTxtSync(path);
+}
+
+@Concurrent
+function importMarkup(path: string, kind: string): MarkupResult {
+  return parseMarkupSync(path, kind);
+}
+
+@Concurrent
+function importMobi(path: string): MobiResult {
+  const parsed: MobiResult = parseMobiSync(path);
+  // 封面是整本书的子视图，只把封面所在的字节传回界面线程。
+  if (parsed.coverBytes !== null) {
+    parsed.coverBytes = parsed.coverBytes.slice();
+  }
+  return parsed;
+}
+
 export class BookImporter {
   private db: BookDb;
   private ctx: Context;
@@ -289,62 +310,52 @@ export class BookImporter {
     if (uri.startsWith('file:///')) {
       openPath = uri.substring(7);
     }
+    let srcName: string = this.nameFromUri(uri);
     let src: fs.File;
     try {
-      src = fs.openSync(openPath, fs.OpenMode.READ_ONLY);
+      src = await fs.open(openPath, fs.OpenMode.READ_ONLY);
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'open picked uri failed: %{public}s', JSON.stringify(e));
       return { ok: false, reason: 'COPY_FAILED', book: null };
     }
 
-    let srcName: string = this.nameFromUri(uri);
-    if (fileExtension(srcName).length === 0 && src.path.length > 0) {
-      // uri 里没有扩展名（少数来源）→ 退回真实路径的末段
-      srcName = src.path.substring(src.path.lastIndexOf('/') + 1);
-    }
-
     let srcSize: number = 0;
+    let ext: string = '';
+    let id: string = '';
+    let dir: string = '';
+    let dstPath: string = '';
     try {
-      const stat = fs.statSync(src.fd);
-      srcSize = stat.size;
-    } catch (e) {
-      fs.closeSync(src);
-      return { ok: false, reason: 'COPY_FAILED', book: null };
-    }
-
-    const ext = fileExtension(srcName);
-    const rejected: string = this.checkLimits(ext, srcSize);
-    if (rejected.length > 0) {
-      fs.closeSync(src);
-      return { ok: false, reason: rejected, book: null };
-    }
-
-    const id = 'b_' + util.generateRandomUUID(true);
-    const dir = `${this.ctx.filesDir}/${BOOKS_DIR}/${id}`;
-    const dstPath = `${dir}/${srcName}`;
-
-    let copied: boolean = false;
-    try {
-      if (!fs.accessSync(dir)) {
-        fs.mkdirSync(dir, true);
+      if (fileExtension(srcName).length === 0 && src.path.length > 0) {
+        // uri 里没有扩展名（少数来源）→ 退回真实路径的末段
+        srcName = src.path.substring(src.path.lastIndexOf('/') + 1);
       }
+      const stat: fs.Stat = await fs.stat(src.fd);
+      srcSize = stat.size;
+      ext = fileExtension(srcName);
+      const rejected: string = this.checkLimits(ext, srcSize);
+      if (rejected.length > 0) {
+        return { ok: false, reason: rejected, book: null };
+      }
+
+      id = 'b_' + util.generateRandomUUID(true);
+      dir = `${this.ctx.filesDir}/${BOOKS_DIR}/${id}`;
+      dstPath = `${dir}/${srcName}`;
+      await fs.mkdir(dir, true);
       await fs.copyFile(src.fd, dstPath, 0);
-      copied = true;
     } catch (e) {
       hilog.error(DOMAIN, TAG, 'copy to sandbox failed: %{public}s', JSON.stringify(e));
-    } finally {
-      fs.closeSync(src);
-    }
-    if (!copied) {
-      // 审查报告 B14：失败必须清残留 —— 否则每次失败最多留 100MB 无人认领文件，重试线性堆积
-      this.cleanupFailedCopy(dir, dstPath);
+      if (dstPath.length > 0) {
+        this.cleanupFailedCopy(dir, dstPath);
+      }
       return { ok: false, reason: 'COPY_FAILED', book: null };
+    } finally {
+      await fs.close(src);
     }
 
     // 校验拷贝完整：copyFile 成功但文件没落全（或读权限受限只拷了 0 字节）必须被识别出来，
     // 否则会出现"书架上有这本书、打开却读不出内容"的脏数据。
     try {
-      const dstStat = fs.statSync(dstPath);
+      const dstStat: fs.Stat = await fs.stat(dstPath);
       if (dstStat.size !== srcSize) {
         hilog.error(DOMAIN, TAG, 'copy size mismatch: %{public}d vs %{public}d', dstStat.size, srcSize);
         this.cleanupFailedCopy(dir, dstPath);
@@ -370,7 +381,7 @@ export class BookImporter {
 
     if (ext === 'txt') {
       try {
-        const parsed = parseTxtSync(dstPath);
+        const parsed: TxtParseResult = await taskpool.execute(importTxt, dstPath) as TxtParseResult;
         await this.db.addChapters(id, parsed.chapters);
       } catch (e) {
         // 解析失败也要把书留下（能打开但没目录），不丢用户文件
@@ -405,7 +416,7 @@ export class BookImporter {
       // MOBI / AZW / AZW3：解 PDB 容器 + PalmDOC 解压 → HTML → 同样转成纯文本 + 预切章。
       // 失败会抛明确错误（DRM / 不支持的压缩），书照样进书架，只是没有目录。
       try {
-        const parsed = parseMobiSync(dstPath);
+        const parsed: MobiResult = await taskpool.execute(importMobi, dstPath) as MobiResult;
         book = {
           id: id,
           title: parsed.title.length > 0 ? parsed.title : book.title,
@@ -431,7 +442,7 @@ export class BookImporter {
       // html / md / fb2：**导入时**转成纯文本并预切章落盘 —— 阅读端直接走 TxtSource，
       // 所以阅读页对这三种格式零改动（详见 MarkupParser 文件头）
       try {
-        const parsed = parseMarkupSync(dstPath, parseKindOf(ext));
+        const parsed: MarkupResult = await taskpool.execute(importMarkup, dstPath, parseKindOf(ext)) as MarkupResult;
         book = {
           id: id,
           title: parsed.title.length > 0 ? parsed.title : book.title,
